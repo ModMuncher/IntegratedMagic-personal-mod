@@ -390,7 +390,10 @@ namespace {
                 CancelFieldCapture();
             }
         } else {
-            if (g_fieldCapture.active) ImGuiMCP::BeginDisabled(true);
+            // 快照点击前的状态：按钮会把 g_fieldCapture.active 置为 true，若 Begin/End 前后各读一次，
+            // 点击那一帧就会只 pop 不 push，逐帧吃掉 Style.Alpha，菜单越点越透明。
+            const bool capBlocked = g_fieldCapture.active;
+            if (capBlocked) ImGuiMCP::BeginDisabled(true);
             if (ImGuiMCP::SmallButton(IntegratedMagic::Strings::Get("Btn_Cap", "Cap").c_str())) {
                 g_fieldCapture = {&field, wantKeyboard, true};
                 CaptureState::Get().Request();
@@ -400,7 +403,7 @@ namespace {
                 ImGuiMCP::SetTooltip("%s",
                                      IntegratedMagic::Strings::Get("Tooltip_Cap", "Click, then press a key to bind").c_str());
             }
-            if (g_fieldCapture.active) ImGuiMCP::EndDisabled();
+            if (capBlocked) ImGuiMCP::EndDisabled();
         }
 
         if (cfg && rowPos > 0) {
