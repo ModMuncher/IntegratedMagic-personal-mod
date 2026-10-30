@@ -1,0 +1,16 @@
+{
+  "name": "integrated-magic",
+  "dependencies": [
+    "simpleini",
+    "nlohmann-json",
+    "fmt",
+    "spdlog",
+    "directxtk",
+    "rapidcsv",
+    {
+      "name": "imgui",
+      "features": ["dx11-binding", "win32-binding", "freetype"]
+    }
+  ],
+  "builtin-baseline": "ee12231b20c95013c6638d845d04c91559a1d1ff"
+}

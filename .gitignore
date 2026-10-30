@@ -1,0 +1,32 @@
+# ---- 构建产物（绝不进 git：CMake 把绝对路径焊进 build 目录，搬机器即失效）----
+build/
+install/
+
+# ---- 构建日志 ----
+build-logs/
+*.build.log
+
+# ---- 手工备份快照（留盘不进仓，git 历史即快照）----
+*.bak
+*.bak-*
+*.bak_*
+*.bak.*
+
+# ---- 临时 / 中间产物 ----
+tmp/
+.tmp/
+backup/
+__pycache__/
+*.pyc
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# ---- 编译中间文件（万一漏到源码树）----
+*.obj
+*.pdb
+*.ilk
+*.exp
