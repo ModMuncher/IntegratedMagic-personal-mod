@@ -422,11 +422,15 @@ namespace IntegratedMagic {
             return false;
         };
 
-        // 鼠标侧键 1/2（M4/M5）没有自己的键帽素材：复用 M 键帽，数字由绘制层补在右侧
-        // （include/UI/KeyBadge.h）。必须在查表之前处理，否则 260 会落到 "{:02x}.svg" 的
-        // 兜底路径去找一个不存在的 104.svg，最终返回空图标、栏位上一片空白。
-        if (scancode == KeyBadge::kSide1 || scancode == KeyBadge::kSide2) {
-            if (tryLoad("M_Key_Dark.svg")) return keyboard_icons_[scancode];
+        // 鼠标侧键 1/2（M4/M5）各有自己的整键帽素材（M4_Key_Dark.svg / M5_Key_Dark.svg，
+        // 见 include/UI/KeyBadge.h）。必须在通用查表之前处理，否则 260 会落到 "{:02x}.svg"
+        // 的兜底路径去找一个不存在的 104.svg，最终返回空图标、栏位上一片空白。
+        if (const char* sideIcon = KeyBadge::IconFile(scancode)) {
+            if (tryLoad(sideIcon)) return keyboard_icons_[scancode];
+            // 素材缺失：记一个占位，避免每帧重复读盘；绘制层会用文字兜底。
+            Image sentinel{};
+            sentinel.loadedSize = targetSize;
+            keyboard_icons_[scancode] = sentinel;
             return kEmpty;
         }
 
