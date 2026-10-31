@@ -319,42 +319,112 @@ namespace {
                icfg.GamepadButton1.load(std::memory_order_relaxed) != -1;
     }
 
-    // 修饰键只对「范围覆盖到的槽位」生效，与 HudFrameLogic::FillHudViewFromConfig 的 inRange 同一套判定。
-    inline bool ModifierCoversSlot(const IntegratedMagic::Config::ModifierBinding& m, int slot) {
-        if (m.code < 0 || slot < 0) return false;
-        return m.rangeStart < 0 || (slot >= m.rangeStart && slot <= m.rangeEnd);
-    }
-
-    // 该槽位上生效的修饰键码（没有则 -1）。一个槽位按「槽位独占」语义只应有一个。
-    inline int SlotModifierCode(const IntegratedMagic::MagicConfig& cfg, bool wantKeyboard, int slot) {
-        if (slot < 0) return -1;
-        const auto& mods = wantKeyboard ? cfg.modifierKeyboard : cfg.modifierGamepad;
-        for (const auto& m : mods)
-            if (ModifierCoversSlot(m, slot)) return m.code;
-        return -1;
-    }
-
-    // 解绑「某个键在某个槽位上」的修饰关系，但不碰任何键位绑定：
-    // 单槽条目直接删除；范围端点收缩一格；整段 / 范围中间无法用 {start,end} 表达拆分，整条删除。
-    void UnmarkSlotModifier(IntegratedMagic::MagicConfig& cfg, bool wantKeyboard, int code, int slot) {
-        if (code < 0 || slot < 0) return;
+    // 清除某个键的全部修饰记录——连同它整段管理范围（覆盖或清除修饰键时按此处理）。
+    void UnmarkKeyModifier(IntegratedMagic::MagicConfig& cfg, bool wantKeyboard, int code) {
+        if (code < 0) return;
         auto& mods = wantKeyboard ? cfg.modifierKeyboard : cfg.modifierGamepad;
         for (auto& m : mods) {
-            if (m.code != code || !ModifierCoversSlot(m, slot)) continue;
-
-            const bool wholeHud = m.rangeStart < 0;
-            const bool singleSlot = (m.rangeStart == slot && m.rangeEnd == slot);
-            if (wholeHud || singleSlot || (slot > m.rangeStart && slot < m.rangeEnd)) {
-                m.code = -1;
-                m.rangeStart = -1;
-                m.rangeEnd = -1;
-            } else if (slot == m.rangeStart) {
-                m.rangeStart = slot + 1;
-            } else {
-                m.rangeEnd = slot - 1;
-            }
-            return;
+            if (m.code != code) continue;
+            m.code = -1;
+            m.rangeStart = -1;
+            m.rangeEnd = -1;
         }
+    }
+
+    // 该键所有管理范围的可读文本（栏位从 1 起算；整条 HUD 显示 1-N）。
+    std::string ModifierRangeText(const IntegratedMagic::MagicConfig& cfg, bool wantKeyboard, int code) {
+        const auto& mods = wantKeyboard ? cfg.modifierKeyboard : cfg.modifierGamepad;
+        const int n = static_cast<int>(cfg.SlotCount());
+        std::string out;
+        for (const auto& m : mods) {
+            if (m.code != code) continue;
+            const int a = (m.rangeStart < 0) ? 1 : m.rangeStart + 1;
+            const int b = (m.rangeStart < 0) ? n : m.rangeEnd + 1;
+            if (!out.empty()) out += "、";
+            out += std::format("{}-{}", a, b);
+        }
+        return out;
+    }
+
+    // 控制页左侧列表只在「修饰键的起点栏位」上金色，所以要看 rangeStart 而不是覆盖范围。
+    inline bool SlotIsModifierStart(const IntegratedMagic::MagicConfig& cfg, bool wantKeyboard, int slot) {
+        if (slot < 0) return false;
+        const auto& mods = wantKeyboard ? cfg.modifierKeyboard : cfg.modifierGamepad;
+        for (const auto& m : mods)
+            if (m.code >= 0 && m.rangeStart == slot) return true;
+        return false;
+    }
+
+    void AppendSlotIfBound(std::string& out, int slot, const std::atomic<int>* exceptField,
+                           const std::atomic<int>& f0, const std::atomic<int>& f1, const std::atomic<int>& f2,
+                           int code) {
+        const bool hit = (&f0 != exceptField && f0.load(std::memory_order_relaxed) == code) ||
+                         (&f1 != exceptField && f1.load(std::memory_order_relaxed) == code) ||
+                         (&f2 != exceptField && f2.load(std::memory_order_relaxed) == code);
+        if (!hit) return;
+        if (!out.empty()) out += "、";
+        out += std::to_string(slot + 1);
+    }
+
+    // 这个键还作为普通键绑在哪些栏位上（排除 exceptField 本身）。
+    std::string OtherBindingSlotText(const IntegratedMagic::MagicConfig& cfg, bool wantKeyboard, int code,
+                                     const std::atomic<int>* exceptField) {
+        std::string out;
+        const int n = static_cast<int>(cfg.SlotCount());
+        for (int i = 0; i < n; ++i) {
+            const auto& s = cfg.slotInput[static_cast<std::size_t>(i)];
+            if (wantKeyboard)
+                AppendSlotIfBound(out, i, exceptField, s.KeyboardScanCode1, s.KeyboardScanCode2, s.KeyboardScanCode3,
+                                  code);
+            else
+                AppendSlotIfBound(out, i, exceptField, s.GamepadButton1, s.GamepadButton2, s.GamepadButton3, code);
+        }
+        return out;
+    }
+
+    // 修饰键独占优先级更高：确认后把该键在其它栏位的普通键绑定全部解除（保留 exceptField）。
+    void ClearOtherBindings(IntegratedMagic::MagicConfig& cfg, bool wantKeyboard, int code,
+                            const std::atomic<int>* exceptField) {
+        const int n = static_cast<int>(cfg.SlotCount());
+        for (int i = 0; i < n; ++i) {
+            auto& s = cfg.slotInput[static_cast<std::size_t>(i)];
+            if (wantKeyboard) {
+                if (&s.KeyboardScanCode1 != exceptField && s.KeyboardScanCode1.load(std::memory_order_relaxed) == code)
+                    s.KeyboardScanCode1.store(-1, std::memory_order_relaxed);
+                if (&s.KeyboardScanCode2 != exceptField && s.KeyboardScanCode2.load(std::memory_order_relaxed) == code)
+                    s.KeyboardScanCode2.store(-1, std::memory_order_relaxed);
+                if (&s.KeyboardScanCode3 != exceptField && s.KeyboardScanCode3.load(std::memory_order_relaxed) == code)
+                    s.KeyboardScanCode3.store(-1, std::memory_order_relaxed);
+            } else {
+                if (&s.GamepadButton1 != exceptField && s.GamepadButton1.load(std::memory_order_relaxed) == code)
+                    s.GamepadButton1.store(-1, std::memory_order_relaxed);
+                if (&s.GamepadButton2 != exceptField && s.GamepadButton2.load(std::memory_order_relaxed) == code)
+                    s.GamepadButton2.store(-1, std::memory_order_relaxed);
+                if (&s.GamepadButton3 != exceptField && s.GamepadButton3.load(std::memory_order_relaxed) == code)
+                    s.GamepadButton3.store(-1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // 需要玩家二次确认的动作：覆盖/清除带管理范围的修饰键、把已绑普通键的键改成修饰键。
+    struct PendingConfirm {
+        enum class Kind { None, OverwriteModifier, ClearModifier, MarkModifier } kind = Kind::None;
+        std::atomic<int>* field = nullptr;
+        bool wantKeyboard = true;
+        int oldCode = -1;
+        int newCode = -1;
+        std::string message;
+    };
+    PendingConfirm g_pendingConfirm{};
+
+    void RequestConfirm(PendingConfirm::Kind kind, std::atomic<int>* field, bool wantKeyboard, int oldCode,
+                        int newCode, std::string message) {
+        g_pendingConfirm.kind = kind;
+        g_pendingConfirm.field = field;
+        g_pendingConfirm.wantKeyboard = wantKeyboard;
+        g_pendingConfirm.oldCode = oldCode;
+        g_pendingConfirm.newCode = newCode;
+        g_pendingConfirm.message = std::move(message);
     }
 
     void CancelFieldCapture() {
@@ -377,9 +447,16 @@ namespace {
                 g_conflictMessage = IntegratedMagic::Strings::Get("Conflict_ModifierKey",
                                                                   "This key is a modifier; it cannot also be a normal binding.");
                 g_conflictPopupOpen = true;
+            } else if (cfg && v != boundBefore && boundBefore != -1 && IsModifierKey(*cfg, wantKeyboard, boundBefore)) {
+                // 这个栏位本身就是一个带管理范围的修饰键：覆盖它必须把该键连同它的整段管理范围
+                // 一起清掉，所以先弹确认，玩家点确定后才真正写入新键。
+                const std::string oldName = KeyNameFromCode(boundBefore, wantKeyboard);
+                const std::string ranges = ModifierRangeText(*cfg, wantKeyboard, boundBefore);
+                const std::string format = IntegratedMagic::Strings::Get(
+                    "Confirm_RebindModifier", "This binding slot holds modifier {} (range {}); overwrite it?");
+                RequestConfirm(PendingConfirm::Kind::OverwriteModifier, &field, wantKeyboard, boundBefore, v,
+                               std::vformat(format, std::make_format_args(oldName, ranges)));
             } else {
-                // 换键即自动解除旧键在本槽位的修饰状态，避免一个槽位残留两个修饰键。
-                if (cfg && v != boundBefore) UnmarkSlotModifier(*cfg, wantKeyboard, boundBefore, g_selectedSlot);
                 field.store(v, std::memory_order_relaxed);
                 dirty = true;
             }
@@ -401,12 +478,20 @@ namespace {
                                                                           "This key is a modifier; it cannot also be a normal binding.");
                         g_conflictPopupOpen = true;
                     } else {
-                        // 同上：新键落盘前先摘掉旧键在本槽位的修饰状态。
-                        if (cfg)
-                            UnmarkSlotModifier(*cfg, wantKeyboard, field.load(std::memory_order_relaxed),
-                                               g_selectedSlot);
-                        field.store(val, std::memory_order_relaxed);
-                        dirty = true;
+                        const int oldVal = field.load(std::memory_order_relaxed);
+                        if (cfg && val != oldVal && oldVal != -1 && IsModifierKey(*cfg, wantKeyboard, oldVal)) {
+                            // 同输入框路径：覆盖修饰键栏位要先确认，确定后连它的管理范围一起清掉。
+                            const std::string oldName = KeyNameFromCode(oldVal, wantKeyboard);
+                            const std::string ranges = ModifierRangeText(*cfg, wantKeyboard, oldVal);
+                            const std::string format = IntegratedMagic::Strings::Get(
+                                "Confirm_RebindModifier",
+                                "This binding slot holds modifier {} (range {}); overwrite it?");
+                            RequestConfirm(PendingConfirm::Kind::OverwriteModifier, &field, wantKeyboard, oldVal, val,
+                                           std::vformat(format, std::make_format_args(oldName, ranges)));
+                        } else {
+                            field.store(val, std::memory_order_relaxed);
+                            dirty = true;
+                        }
                     }
                     g_fieldCapture = {};
                     CaptureState::Get().captureActive.store(false, std::memory_order_relaxed);
@@ -441,26 +526,25 @@ namespace {
         if (cfg && rowPos > 0) {
             ImGuiMCP::SameLine();
             const int curVal = field.load(std::memory_order_relaxed);
-            // 金色只代表「本槽位的这个键是修饰键」。旧实现只比 code、不看范围：一个键在别的
-            // 槽位当修饰键时这里也会亮，本槽位被另一个键占了修饰时反而看不出来。
-            const bool isMod = (curVal != -1 && SlotModifierCode(*cfg, wantKeyboard, g_selectedSlot) == curVal);
+            // 金色就代表「这个键是修饰键」：修饰键本体带管理范围，一个键只能挂一处。
+            const bool isMod = (curVal != -1 && IsModifierKey(*cfg, wantKeyboard, curVal));
             if (isMod) ImGuiMCP::PushStyleColor(ImGuiMCP::ImGuiCol_Button, IM_COL32(180, 120, 30, 220));
             ImGuiMCP::PushID(wantKeyboard ? "kbm" : "gpm");
             if (ImGuiMCP::SmallButton(IntegratedMagic::Strings::Get("Btn_Modifier", "M").c_str())) {
                 if (isMod) {
-                    // 取消修饰：只解除本槽位这一格，键位保留成普通按键（不再连键位一起清空）。
-                    UnmarkSlotModifier(*cfg, wantKeyboard, curVal, g_selectedSlot);
+                    // 再点一次取消修饰：整个键连同它的管理范围一起解除，键位保留成普通按键。
+                    UnmarkKeyModifier(*cfg, wantKeyboard, curVal);
                     dirty = true;
                 } else if (curVal != -1) {
-                    // 槽位独占：本槽位已有别的修饰键时先让玩家取消它，不允许一个槽位挂两个修饰键。
-                    if (const int occupied = SlotModifierCode(*cfg, wantKeyboard, g_selectedSlot); occupied != -1) {
-                        const std::string occupiedName = KeyNameFromCode(occupied, wantKeyboard);
+                    // 这个键还是别的栏位的普通键时，修饰键独占优先级更高：先确认，确认后解除那些绑定。
+                    const std::string others = OtherBindingSlotText(*cfg, wantKeyboard, curVal, &field);
+                    if (!others.empty()) {
+                        const std::string keyName = KeyNameFromCode(curVal, wantKeyboard);
                         const std::string format = IntegratedMagic::Strings::Get(
-                            "Conflict_SlotModifierTaken", "Slot {} already uses modifier {}; unmark it first.");
-                        const int slotIndex = g_selectedSlot + 1;
-                        g_conflictMessage =
-                            std::vformat(format, std::make_format_args(slotIndex, occupiedName));
-                        g_conflictPopupOpen = true;
+                            "Confirm_MarkModifier",
+                            "{} is also bound to slot(s) {} as a normal key; marking it a modifier clears those. Continue?");
+                        RequestConfirm(PendingConfirm::Kind::MarkModifier, &field, wantKeyboard, curVal, curVal,
+                                       std::vformat(format, std::make_format_args(keyName, others)));
                     } else {
                         g_rangePicker.active = true;
                         g_rangePickerFocusRequested = true;
@@ -489,10 +573,18 @@ namespace {
         if (ImGuiMCP::SmallButton(IntegratedMagic::Strings::Get("Btn_Default", "D").c_str())) {
             const int curVal = field.load(std::memory_order_relaxed);
             if (curVal != -1) {
-                field.store(-1, std::memory_order_relaxed);
-                // 只摘掉本槽位的修饰关系：别的槽位同键的绑定/修饰一律不动。
-                if (cfg) UnmarkSlotModifier(*cfg, wantKeyboard, curVal, g_selectedSlot);
-                dirty = true;
+                if (cfg && IsModifierKey(*cfg, wantKeyboard, curVal)) {
+                    // 清空一个带管理范围的修饰键同样要确认：确定后该键连同整段范围一起消失。
+                    const std::string name = KeyNameFromCode(curVal, wantKeyboard);
+                    const std::string ranges = ModifierRangeText(*cfg, wantKeyboard, curVal);
+                    const std::string format = IntegratedMagic::Strings::Get(
+                        "Confirm_ClearModifier", "{} is a modifier (range {}); clear it?");
+                    RequestConfirm(PendingConfirm::Kind::ClearModifier, &field, wantKeyboard, curVal, -1,
+                                   std::vformat(format, std::make_format_args(name, ranges)));
+                } else {
+                    field.store(-1, std::memory_order_relaxed);
+                    dirty = true;
+                }
             }
         }
         if (ImGuiMCP::IsItemHovered()) {
@@ -700,9 +792,11 @@ namespace {
                 any = true;
 
                 const std::string keyName = KeyNameFromCode(m.code, wantKeyboard);
+                // 整条 HUD 也按实际栏位数显示成 1-N，与确认弹窗里的写法保持一致。
+                const int wholeEnd = static_cast<int>(cfg.SlotCount());
                 std::string rangeStr;
                 if (m.rangeStart < 0)
-                    rangeStr = IntegratedMagic::Strings::Get("ModRange_All", "all");
+                    rangeStr = std::format("{}-{}", 1, wholeEnd);
                 else
                     rangeStr = std::format("{}-{}", m.rangeStart + 1, m.rangeEnd + 1);
 
@@ -760,8 +854,8 @@ namespace {
                 std::format("{} {}", IntegratedMagic::Strings::Get("List_Magic_Template", "Magic"), slot + 1),
                 hasKey ? "*" : "-");
 
-            // 这个槽位上挂了修饰键（键盘或手柄任一）时，名字用修饰键同款金色，方便一眼看出。
-            const bool isModded = (SlotModifierCode(cfg, true, slot) != -1 || SlotModifierCode(cfg, false, slot) != -1);
+            // 只在「修饰键的起点栏位」上金色：一眼看出修饰键挂在哪个栏位，而不是整段范围都亮。
+            const bool isModded = (SlotIsModifierStart(cfg, true, slot) || SlotIsModifierStart(cfg, false, slot));
             if (isModded) ImGuiMCP::PushStyleColor(ImGuiMCP::ImGuiCol_Text, IM_COL32(255, 180, 0, 255));
             const bool clicked = ImGuiMCP::Selectable(label.c_str(), g_selectedSlot == slot);
             if (isModded) ImGuiMCP::PopStyleColor();
@@ -2400,37 +2494,11 @@ namespace {
                     const bool isEdit = (g_rangePicker.editIndex >= 0 &&
                                          static_cast<std::size_t>(g_rangePicker.editIndex) < mods.size());
                     const int editIdx = isEdit ? g_rangePicker.editIndex : -1;
-                    // 同一个修饰键（同一个 code）覆盖多段是允许的；不同键不允许范围重叠，
-                    // 否则一个槽位会同时受两个修饰键约束（AND），玩家也分不清当前是哪个状态。
-                    const int targetCode = isEdit ? mods[static_cast<std::size_t>(editIdx)].code : g_rangePicker.pendingCode;
-                    const auto overlaps = [](const IntegratedMagic::Config::ModifierBinding& other, int a, int b) {
-                        if (other.code < 0) return false;
-                        if (other.rangeStart < 0) return true;  // 整条 HUD
-                        return other.rangeStart <= b && a <= other.rangeEnd;
-                    };
-                    int blockedCode = -1;
-                    for (std::size_t mi = 0; mi < mods.size(); ++mi) {
-                        if (static_cast<int>(mi) == editIdx) continue;
-                        const auto& other = mods[mi];
-                        if (other.code == targetCode) continue;  // 同键交给下面的合并逻辑
-                        if (overlaps(other, s, e)) {
-                            blockedCode = other.code;
-                            break;
-                        }
-                    }
-                    if (blockedCode != -1) {
-                        // 槽位独占：这一段已经被别的修饰键占了，拒绝添加并提示是哪个键。
-                        const std::string blockedName = KeyNameFromCode(blockedCode, g_rangePicker.wantKeyboard);
-                        const std::string format = IntegratedMagic::Strings::Get(
-                            "Conflict_ModifierRangeOverlap",
-                            "Slots {}–{} are already covered by modifier {}; clear it there first.");
-                        const int startIndex = s + 1;
-                        const int endIndex = e + 1;
-                        g_conflictMessage =
-                            std::vformat(format, std::make_format_args(startIndex, endIndex, blockedName));
-                        g_conflictPopupOpen = true;
-                        g_rangePicker.firstPick = -1;  // 让玩家重新点起点
-                    } else if (isEdit) {
+                    // 不同修饰键的管理范围允许重叠——这是特意设计的交叉管理（例如 shift 1-6 与
+                    // M5 5-9 同时存在时，5、6 号栏位受两者共同约束），所以这里不做重叠拦截。
+                    const int targetCode =
+                        isEdit ? mods[static_cast<std::size_t>(editIdx)].code : g_rangePicker.pendingCode;
+                    if (isEdit) {
                         // Edit mode: update the existing modifier's range, keep its code.
                         auto& m = mods[static_cast<std::size_t>(editIdx)];
                         m.rangeStart = s;
@@ -2438,36 +2506,20 @@ namespace {
                         dirty = true;
                         g_rangePicker.active = false;
                     } else {
-                        // Add mode: 同键已有相邻/重叠的条目就并成一段，避免同一槽位两条同键记录；
-                        // 否则填第一个空条目。四个条目满了就提示，而不是静默失败。
-                        bool handled = false;
+                        // Add mode：每条记录独立成条（同键多段也不合并），填第一个空条目；
+                        // 条目满了就提示，而不是静默失败。
+                        bool placed = false;
                         for (auto& m : mods) {
-                            if (m.code != targetCode) continue;
-                            if (m.rangeStart < 0) {  // 已经是整条 HUD，无需再分段
-                                handled = true;
-                                break;
-                            }
-                            if (m.rangeStart <= e + 1 && s <= m.rangeEnd + 1) {
-                                m.rangeStart = std::min(m.rangeStart, s);
-                                m.rangeEnd = std::max(m.rangeEnd, e);
+                            if (m.code == -1) {
+                                m.code = targetCode;
+                                m.rangeStart = s;
+                                m.rangeEnd = e;
                                 dirty = true;
-                                handled = true;
+                                placed = true;
                                 break;
                             }
                         }
-                        if (!handled) {
-                            for (auto& m : mods) {
-                                if (m.code == -1) {
-                                    m.code = targetCode;
-                                    m.rangeStart = s;
-                                    m.rangeEnd = e;
-                                    dirty = true;
-                                    handled = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!handled) {
+                        if (!placed) {
                             const std::size_t maxModifiers = mods.size();
                             const std::string format = IntegratedMagic::Strings::Get(
                                 "Conflict_ModifierSlotsFull", "No free modifier entry left (max {}).");
@@ -2497,6 +2549,63 @@ namespace {
         ImGuiMCP::Spacing();
         if (ImGuiMCP::Button(IntegratedMagic::Strings::Get("Btn_Ok", "OK").c_str())) g_conflictPopupOpen = false;
         ImGuiMCP::End();
+    }
+
+    // 二次确认窗口：覆盖/清除带管理范围的修饰键、把已绑普通键的键改成修饰键。
+    void DrawConfirmPopup(IntegratedMagic::MagicConfig& cfg, bool& dirty) {
+        if (g_pendingConfirm.kind == PendingConfirm::Kind::None) return;
+
+        const ImGuiMCP::ImVec2 disp = ImGuiMCP::GetIO()->DisplaySize;
+        ImGuiMCP::SetNextWindowPos(ImGuiMCP::ImVec2(disp.x * 0.5f, disp.y * 0.5f), ImGuiMCP::ImGuiCond_Always,
+                                   ImGuiMCP::ImVec2(0.5f, 0.5f));
+        ImGuiMCP::SetNextWindowSize(ImGuiMCP::ImVec2(520.f, 0.f), ImGuiMCP::ImGuiCond_Always);
+        bool open = true;
+        if (!ImGuiMCP::Begin(IntegratedMagic::Strings::Get("Confirm_Title", "Confirm").c_str(), &open,
+                             ImGuiMCP::ImGuiWindowFlags_NoResize | ImGuiMCP::ImGuiWindowFlags_NoCollapse)) {
+            ImGuiMCP::End();
+            return;
+        }
+        ImGuiMCP::Dummy(ImGuiMCP::ImVec2(0.f, 8.f));
+        ImGuiMCP::TextWrapped("%s", g_pendingConfirm.message.c_str());
+        ImGuiMCP::Spacing();
+        const bool ok = ImGuiMCP::Button(IntegratedMagic::Strings::Get("Btn_Ok", "OK").c_str());
+        ImGuiMCP::SameLine();
+        const bool cancel = ImGuiMCP::Button(IntegratedMagic::Strings::Get("Btn_Cancel", "Cancel").c_str());
+        ImGuiMCP::End();
+
+        if (!ok && !cancel && open) return;  // 还在等玩家决定
+
+        if (ok) {
+            switch (g_pendingConfirm.kind) {
+                case PendingConfirm::Kind::OverwriteModifier:
+                    // 覆盖：旧键连同它的整段管理范围一起清掉，然后才写入新键。
+                    UnmarkKeyModifier(cfg, g_pendingConfirm.wantKeyboard, g_pendingConfirm.oldCode);
+                    if (g_pendingConfirm.field)
+                        g_pendingConfirm.field->store(g_pendingConfirm.newCode, std::memory_order_relaxed);
+                    dirty = true;
+                    break;
+                case PendingConfirm::Kind::ClearModifier:
+                    UnmarkKeyModifier(cfg, g_pendingConfirm.wantKeyboard, g_pendingConfirm.oldCode);
+                    if (g_pendingConfirm.field) g_pendingConfirm.field->store(-1, std::memory_order_relaxed);
+                    dirty = true;
+                    break;
+                case PendingConfirm::Kind::MarkModifier:
+                    // 修饰键独占优先级更高：解除该键在其它栏位上的普通键绑定，然后照常选范围。
+                    ClearOtherBindings(cfg, g_pendingConfirm.wantKeyboard, g_pendingConfirm.oldCode,
+                                       g_pendingConfirm.field);
+                    g_rangePicker.active = true;
+                    g_rangePickerFocusRequested = true;
+                    g_rangePicker.wantKeyboard = g_pendingConfirm.wantKeyboard;
+                    g_rangePicker.pendingCode = g_pendingConfirm.oldCode;
+                    g_rangePicker.firstPick = g_selectedSlot;
+                    g_rangePicker.editIndex = -1;
+                    dirty = true;
+                    break;
+                default:
+                    break;
+            }
+        }
+        g_pendingConfirm = {};
     }
 
     void DrawPresetMessagePopup() {
@@ -3298,6 +3407,7 @@ void __stdcall IntegratedMagic::MENU::DrawSettings() {
 
     DrawModifierRangePicker(cfg, dirty);
     DrawConflictPopup();
+    DrawConfirmPopup(cfg, dirty);
     DrawPresetMessagePopup();
     DrawPresetExportPopup();
     DrawPresetPreviewPopup();
