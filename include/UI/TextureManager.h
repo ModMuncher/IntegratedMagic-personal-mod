@@ -32,7 +32,9 @@ namespace IntegratedMagic {
     constexpr int kMouseLeftIndex = 256;
     constexpr int kMouseRightIndex = 257;
     constexpr int kMouseMiddleIndex = 258;
-    constexpr int kBlankKeyIndex = 259;
+    // 空白键帽只是占位素材，不能占用真实键码：259/260 是鼠标侧键 1/2（M4/M5），
+    // 之前把它设成 259 会让「绑定侧键 1」查到空白键帽，栏位里看起来就是没显示。
+    constexpr int kBlankKeyIndex = 300;
 
     class TextureManager {
     public:

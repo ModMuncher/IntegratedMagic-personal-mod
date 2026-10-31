@@ -10,6 +10,7 @@
 
 #include "Config/ConfigAdapter.h"
 #include "PCH.h"
+#include "UI/KeyBadge.h"
 #include "UI/Strings.h"
 
 #define NANOSVG_IMPLEMENTATION
@@ -420,6 +421,14 @@ namespace IntegratedMagic {
             }
             return false;
         };
+
+        // 鼠标侧键 1/2（M4/M5）没有自己的键帽素材：复用 M 键帽，数字由绘制层补在右侧
+        // （include/UI/KeyBadge.h）。必须在查表之前处理，否则 260 会落到 "{:02x}.svg" 的
+        // 兜底路径去找一个不存在的 104.svg，最终返回空图标、栏位上一片空白。
+        if (scancode == KeyBadge::kSide1 || scancode == KeyBadge::kSide2) {
+            if (tryLoad("M_Key_Dark.svg")) return keyboard_icons_[scancode];
+            return kEmpty;
+        }
 
         for (auto const& [filename, idx] : kb_named_map_) {
             if (idx != scancode) continue;

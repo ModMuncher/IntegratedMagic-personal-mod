@@ -26,6 +26,7 @@
 #include "Shared/SpellSettings.h"
 #include "Shared/SpellType.h"
 #include "Shared/StanceType.h"
+#include "UI/KeyBadge.h"
 #include "UI/PinyinInitials.h"
 #include "UI/PolyFill.h"
 #include "UI/SlotLayout.h"
@@ -179,9 +180,11 @@ namespace {
         }
 
         if (code >= kMouseButtonBase) {
-            static constexpr const char* kMouse[] = {"Mouse Left", "Mouse Right", "Mouse Middle", "Mouse Side 1", "Mouse Side 2"};
+            // 鼠标侧键 1/2（259/260）统一叫 M4 / M5，与栏位里「M 键帽 + 数字」的显示一致。
+            if (const char* compact = IntegratedMagic::KeyBadge::CompactName(code)) return compact;
+            static constexpr const char* kMouse[] = {"Mouse Left", "Mouse Right", "Mouse Middle"};
             const int idx = code - kMouseButtonBase;
-            if (idx >= 0 && idx < 5) return LocKey(kMouse[idx]);
+            if (idx >= 0 && idx < 3) return LocKey(kMouse[idx]);
             return std::format("Mouse {}", code - kMouseButtonBase);
         }
 
@@ -360,6 +363,11 @@ namespace {
                 field.store(v, std::memory_order_relaxed);
                 dirty = true;
             }
+        }
+        if (ImGuiMCP::IsItemHovered()) {
+            // 数字框只能显示原始键码（鼠标侧键即 259/260）；悬停时补一句可读键名（M4/M5）。
+            if (const int cur = field.load(std::memory_order_relaxed); cur != -1)
+                ImGuiMCP::SetTooltip("%s", KeyNameFromCode(cur, wantKeyboard).c_str());
         }
         ImGuiMCP::SameLine();
 
@@ -2934,7 +2942,11 @@ namespace {
                 const float iconSize = st.buttonLabelIconSize;
                 const float spacing = st.buttonLabelIconSpacing;
                 const float margin = st.buttonLabelMargin;
-                const float totalW = totalCount * iconSize + (totalCount - 1) * spacing;
+                // 与 HUD 同一套宽度算法：侧键（M4/M5）多占一段数字宽度，整行才能正确居中。
+                float totalW = 0.f;
+                for (const int c : gating) totalW += IntegratedMagic::KeyBadge::EntryWidth(c, iconSize);
+                for (const int c : keys) totalW += IntegratedMagic::KeyBadge::EntryWidth(c, iconSize);
+                if (totalCount > 1) totalW += static_cast<float>(totalCount - 1) * spacing;
 
                 // 与 HUD 一致：朝向/远离 HUD 中心的方向（用于 TowardCenter / AwayFromCenter）。
                 const float ddx = center.x - pos.x, ddy = center.y - pos.y;
@@ -2985,24 +2997,30 @@ namespace {
                 startY += st.buttonLabelOffsetY;
 
                 float x = startX;
-                for (const int c : gating) {
+                // 一个键帽 + 需要时右侧的数字（鼠标侧键 M4/M5），宽度与 HUD 的 KeyBadge 一致。
+                const auto drawKeyIcon = [&](int c, ImGuiMCP::ImU32 tint) {
                     const auto& img = IntegratedMagic::TextureManager::GetKeyboardIcon(c);
-                    if (!img.valid()) continue;
+                    if (!img.valid()) return;
                     DL::AddImage(dl, reinterpret_cast<ImGuiMCP::ImTextureID>(img.texture),
                                  ImGuiMCP::ImVec2(x, startY), ImGuiMCP::ImVec2(x + iconSize, startY + iconSize),
-                                 ImGuiMCP::ImVec2(img.u0, img.v0), ImGuiMCP::ImVec2(img.u1, img.v1),
-                                 IM_COL32(255, 180, 0, 255));
-                    x += iconSize + spacing;
-                }
-                for (const int c : keys) {
-                    const auto& img = IntegratedMagic::TextureManager::GetKeyboardIcon(c);
-                    if (!img.valid()) continue;
-                    DL::AddImage(dl, reinterpret_cast<ImGuiMCP::ImTextureID>(img.texture),
-                                 ImGuiMCP::ImVec2(x, startY), ImGuiMCP::ImVec2(x + iconSize, startY + iconSize),
-                                 ImGuiMCP::ImVec2(img.u0, img.v0), ImGuiMCP::ImVec2(img.u1, img.v1),
-                                 IM_COL32(255, 255, 255, 255));
-                    x += iconSize + spacing;
-                }
+                                 ImGuiMCP::ImVec2(img.u0, img.v0), ImGuiMCP::ImVec2(img.u1, img.v1), tint);
+                    if (const char* digit = IntegratedMagic::KeyBadge::SideDigit(c)) {
+                        ImGuiMCP::ImFont* font = ImGuiMCP::GetFont();
+                        const float defSize = std::max(ImGuiMCP::GetFontSize(), 1.f);
+                        ImGuiMCP::ImVec2 ts{};
+                        ImGuiMCP::CalcTextSize(&ts, digit, nullptr, false, -1.f);
+                        const float digitSize = iconSize * IntegratedMagic::KeyBadge::kDigitHeightRatio;
+                        const float digitW = ts.x * (digitSize / defSize);
+                        const float slotW = iconSize * IntegratedMagic::KeyBadge::kDigitSlotRatio;
+                        DL::AddText(dl, font, digitSize,
+                                    ImGuiMCP::ImVec2(x + iconSize + (slotW - digitW) * 0.5f,
+                                                     startY + (iconSize - digitSize) * 0.5f),
+                                    tint, digit, nullptr, 0.f);
+                    }
+                    x += IntegratedMagic::KeyBadge::EntryWidth(c, iconSize) + spacing;
+                };
+                for (const int c : gating) drawKeyIcon(c, IM_COL32(255, 180, 0, 255));
+                for (const int c : keys) drawKeyIcon(c, IM_COL32(255, 255, 255, 255));
             }
         }
 

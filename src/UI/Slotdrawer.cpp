@@ -13,6 +13,7 @@
 #include "UI/HudState.h"
 #include "UI/HudTextUtil.h"
 #include "UI/HudView.h"
+#include "UI/KeyBadge.h"
 #include "UI/PolyFill.h"
 #include "UI/SlotAnimator.h"
 #include "UI/SlotLayout.h"
@@ -744,6 +745,27 @@ namespace IntegratedMagic::HUD::SlotDrawer {
         dl->AddCircle(c, r, st.ringCenterBorder, 16, 1.f);
     }
 
+    namespace {
+        // 鼠标侧键（M4/M5）没有独立键帽素材：键帽用 M_Key_Dark.svg，数字画在它右侧。
+        // 颜色与透明度跟随键帽 tint，另加一层淡阴影，保证压在世界画面上也看得清。
+        void DrawSideDigit(ImDrawList* dl, int code, float x, float y, float iconSize, ImU32 tint) {
+            const char* digit = KeyBadge::SideDigit(code);
+            if (!digit) return;
+            ImFont* font = ImGui::GetFont();
+            if (!font) return;
+
+            const float fontSize = iconSize * KeyBadge::kDigitHeightRatio;
+            const ImVec2 ts = font->CalcTextSizeA(fontSize, FLT_MAX, -1.f, digit);
+            const float slotW = iconSize * KeyBadge::kDigitSlotRatio;
+            const float dx = x + iconSize + (slotW - ts.x) * 0.5f;
+            const float dy = y + (iconSize - ts.y) * 0.5f;
+
+            const int alpha = static_cast<int>((tint >> IM_COL32_A_SHIFT) & 0xFF);
+            dl->AddText(font, fontSize, ImVec2(dx + 1.f, dy + 1.f), IM_COL32(0, 0, 0, alpha / 2), digit);
+            dl->AddText(font, fontSize, ImVec2(dx, dy), tint, digit);
+        }
+    }
+
     void DrawSlotHotkeyIcons(ImDrawList* dl, ImVec2 center, float slotR, const SlotView& s, const HudView& v,
                              float extraUpOffset) {
         const auto& st = StyleConfig::Get();
@@ -779,32 +801,45 @@ namespace IntegratedMagic::HUD::SlotDrawer {
         }
         if (gatingCount == 0 && keyCount == 0) return;
 
-        const int totalCount = gatingCount + keyCount;
-        const float totalW = totalCount * kIconSize + (totalCount - 1) * kSpacing;
+        // 每项占位宽度按「是否需在键帽右侧补数字」累计：鼠标侧键（M4/M5）比普通键帽多一段，
+        // 这样 M5+1 这类组合的整行居中和 Shift+1 走同一套算法。
+        const bool gatingIsKeyboard = (iconType == ButtonIconType::Keyboard);
+        float totalW = 0.f;
+        int totalCount = 0;
+        for (int k = 0; k < gatingCount; ++k) {
+            totalW += gatingIsKeyboard ? KeyBadge::EntryWidth(gatingCodes[static_cast<std::size_t>(k)], kIconSize)
+                                       : kIconSize;
+            ++totalCount;
+        }
+        for (int k = 0; k < keyCount; ++k) {
+            totalW += keys[k].isGamepad ? kIconSize : KeyBadge::EntryWidth(keys[k].code, kIconSize);
+            ++totalCount;
+        }
+        if (totalCount > 1) totalW += static_cast<float>(totalCount - 1) * kSpacing;
+
         const float startX = center.x - totalW * 0.5f;
         const float startY = center.y - slotR - kMarginY - kIconSize - extraUpOffset;
 
         const ImU32 goldTint = IM_COL32(255, 180, 0, 255);
-        int drawn = 0;
+        float x = startX;
         for (int k = 0; k < gatingCount; ++k) {
-            const auto& img = (iconType == ButtonIconType::Keyboard)
-                                  ? TextureManager::GetKeyboardIcon(gatingCodes[static_cast<std::size_t>(k)])
-                                  : TextureManager::GetGamepadButtonIcon(gatingCodes[static_cast<std::size_t>(k)],
-                                                                         iconType);
+            const int code = gatingCodes[static_cast<std::size_t>(k)];
+            const auto& img = gatingIsKeyboard ? TextureManager::GetKeyboardIcon(code)
+                                               : TextureManager::GetGamepadButtonIcon(code, iconType);
             if (!img.valid()) continue;
-            const float x = startX + drawn * (kIconSize + kSpacing);
             dl->AddImage(reinterpret_cast<ImTextureID>(img.texture), {x, startY},
                          {x + kIconSize, startY + kIconSize}, {0.f, 0.f}, {1.f, 1.f}, goldTint);
-            ++drawn;
+            if (gatingIsKeyboard) DrawSideDigit(dl, code, x, startY, kIconSize, goldTint);
+            x += (gatingIsKeyboard ? KeyBadge::EntryWidth(code, kIconSize) : kIconSize) + kSpacing;
         }
         for (int k = 0; k < keyCount; ++k) {
             const auto& img = keys[k].isGamepad ? TextureManager::GetGamepadButtonIcon(keys[k].code, iconType)
                                                 : TextureManager::GetKeyboardIcon(keys[k].code);
             if (!img.valid()) continue;
-            const float x = startX + drawn * (kIconSize + kSpacing);
             dl->AddImage(reinterpret_cast<ImTextureID>(img.texture), {x, startY},
                          {x + kIconSize, startY + kIconSize}, {0.f, 0.f}, {1.f, 1.f}, IM_COL32(255, 255, 255, 255));
-            ++drawn;
+            if (!keys[k].isGamepad) DrawSideDigit(dl, keys[k].code, x, startY, kIconSize, IM_COL32(255, 255, 255, 255));
+            x += (keys[k].isGamepad ? kIconSize : KeyBadge::EntryWidth(keys[k].code, kIconSize)) + kSpacing;
         }
     }
 
@@ -844,8 +879,21 @@ namespace IntegratedMagic::HUD::SlotDrawer {
         const float iconSize = st.buttonLabelIconSize;
         const float spacing = st.buttonLabelIconSpacing;
         const float margin = st.buttonLabelMargin;
-        const int totalCount = gatingCount + keyCount;
-        const float totalW = totalCount * iconSize + (totalCount - 1) * spacing;
+
+        // 与 DrawSlotHotkeyIcons 同一套算法：侧键（M4/M5）比普通键帽多占一段数字宽度。
+        const bool gatingIsKeyboard = (iconType == ButtonIconType::Keyboard);
+        float totalW = 0.f;
+        int totalCount = 0;
+        for (int k = 0; k < gatingCount; ++k) {
+            totalW += gatingIsKeyboard ? KeyBadge::EntryWidth(gatingCodes[static_cast<std::size_t>(k)], iconSize)
+                                       : iconSize;
+            ++totalCount;
+        }
+        for (int k = 0; k < keyCount; ++k) {
+            totalW += keys[k].isGamepad ? iconSize : KeyBadge::EntryWidth(keys[k].code, iconSize);
+            ++totalCount;
+        }
+        if (totalCount > 1) totalW += static_cast<float>(totalCount - 1) * spacing;
 
         const ImVec2 labelDir = [&]() -> ImVec2 {
             switch (st.buttonLabelCorner) {
@@ -907,26 +955,25 @@ namespace IntegratedMagic::HUD::SlotDrawer {
         const ImU32 goldTint = IM_COL32(255, 180, 0, static_cast<int>(alpha * 255.f));
         const ImU32 keyTint = IM_COL32(255, 255, 255, static_cast<int>(alpha * 255.f));
 
-        int drawn = 0;
+        float x = startX;
         for (int k = 0; k < gatingCount; ++k) {
-            const auto& img = (iconType == ButtonIconType::Keyboard)
-                                  ? TextureManager::GetKeyboardIcon(gatingCodes[static_cast<std::size_t>(k)])
-                                  : TextureManager::GetGamepadButtonIcon(gatingCodes[static_cast<std::size_t>(k)],
-                                                                         iconType);
+            const int code = gatingCodes[static_cast<std::size_t>(k)];
+            const auto& img = gatingIsKeyboard ? TextureManager::GetKeyboardIcon(code)
+                                               : TextureManager::GetGamepadButtonIcon(code, iconType);
             if (!img.valid()) continue;
-            const float x = startX + drawn * (iconSize + spacing);
             dl->AddImage(reinterpret_cast<ImTextureID>(img.texture), {x, startY},
                          {x + iconSize, startY + iconSize}, {0.f, 0.f}, {1.f, 1.f}, goldTint);
-            ++drawn;
+            if (gatingIsKeyboard) DrawSideDigit(dl, code, x, startY, iconSize, goldTint);
+            x += (gatingIsKeyboard ? KeyBadge::EntryWidth(code, iconSize) : iconSize) + spacing;
         }
         for (int k = 0; k < keyCount; ++k) {
             const auto& img = keys[k].isGamepad ? TextureManager::GetGamepadButtonIcon(keys[k].code, iconType)
                                                 : TextureManager::GetKeyboardIcon(keys[k].code);
             if (!img.valid()) continue;
-            const float x = startX + drawn * (iconSize + spacing);
             dl->AddImage(reinterpret_cast<ImTextureID>(img.texture), {x, startY},
                          {x + iconSize, startY + iconSize}, {0.f, 0.f}, {1.f, 1.f}, keyTint);
-            ++drawn;
+            if (!keys[k].isGamepad) DrawSideDigit(dl, keys[k].code, x, startY, iconSize, keyTint);
+            x += (keys[k].isGamepad ? iconSize : KeyBadge::EntryWidth(keys[k].code, iconSize)) + spacing;
         }
     }
 
