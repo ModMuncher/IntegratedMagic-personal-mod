@@ -366,12 +366,15 @@ namespace {
         out += std::to_string(slot + 1);
     }
 
-    // 这个键还作为普通键绑在哪些栏位上（排除 exceptField 本身）。
+    // 这个键还作为普通键绑在哪些**别的**栏位上。
+    // 本魔法栏（exceptSlot）整栏跳过：玩家在某个栏位上绑普通键再点修饰，本身就是这栏的键，
+    // 不应该弹确认；只有别的栏位也用了这个键才需要问。
     std::string OtherBindingSlotText(const IntegratedMagic::MagicConfig& cfg, bool wantKeyboard, int code,
-                                     const std::atomic<int>* exceptField) {
+                                     const std::atomic<int>* exceptField, int exceptSlot) {
         std::string out;
         const int n = static_cast<int>(cfg.SlotCount());
         for (int i = 0; i < n; ++i) {
+            if (i == exceptSlot) continue;
             const auto& s = cfg.slotInput[static_cast<std::size_t>(i)];
             if (wantKeyboard)
                 AppendSlotIfBound(out, i, exceptField, s.KeyboardScanCode1, s.KeyboardScanCode2, s.KeyboardScanCode3,
@@ -382,11 +385,12 @@ namespace {
         return out;
     }
 
-    // 修饰键独占优先级更高：确认后把该键在其它栏位的普通键绑定全部解除（保留 exceptField）。
+    // 修饰键独占优先级更高：确认后把该键在其它栏位的普通键绑定全部解除（保留本栏位）。
     void ClearOtherBindings(IntegratedMagic::MagicConfig& cfg, bool wantKeyboard, int code,
-                            const std::atomic<int>* exceptField) {
+                            const std::atomic<int>* exceptField, int exceptSlot) {
         const int n = static_cast<int>(cfg.SlotCount());
         for (int i = 0; i < n; ++i) {
+            if (i == exceptSlot) continue;
             auto& s = cfg.slotInput[static_cast<std::size_t>(i)];
             if (wantKeyboard) {
                 if (&s.KeyboardScanCode1 != exceptField && s.KeyboardScanCode1.load(std::memory_order_relaxed) == code)
@@ -406,6 +410,34 @@ namespace {
         }
     }
 
+    // 把某个键在指定栏位上的普通键绑定清成未绑定（槽位行里 D 按钮的语义）。
+    // 用于「清除修饰键」时彻底还原：修饰关系没了，原来那个绑定槽也不该留下一个普通键。
+    // slot < 0 表示老配置里没有起点信息的"整条 HUD"修饰键，此时按全栏位清该键。
+    void ClearBindingOfCodeAtSlot(IntegratedMagic::MagicConfig& cfg, bool wantKeyboard, int code, int slot) {
+        if (code < 0) return;
+        const int n = static_cast<int>(cfg.SlotCount());
+        const int first = (slot >= 0 && slot < n) ? slot : 0;
+        const int last = (slot >= 0 && slot < n) ? slot : n - 1;
+        for (int i = first; i <= last; ++i) {
+            auto& s = cfg.slotInput[static_cast<std::size_t>(i)];
+            if (wantKeyboard) {
+                if (s.KeyboardScanCode1.load(std::memory_order_relaxed) == code)
+                    s.KeyboardScanCode1.store(-1, std::memory_order_relaxed);
+                if (s.KeyboardScanCode2.load(std::memory_order_relaxed) == code)
+                    s.KeyboardScanCode2.store(-1, std::memory_order_relaxed);
+                if (s.KeyboardScanCode3.load(std::memory_order_relaxed) == code)
+                    s.KeyboardScanCode3.store(-1, std::memory_order_relaxed);
+            } else {
+                if (s.GamepadButton1.load(std::memory_order_relaxed) == code)
+                    s.GamepadButton1.store(-1, std::memory_order_relaxed);
+                if (s.GamepadButton2.load(std::memory_order_relaxed) == code)
+                    s.GamepadButton2.store(-1, std::memory_order_relaxed);
+                if (s.GamepadButton3.load(std::memory_order_relaxed) == code)
+                    s.GamepadButton3.store(-1, std::memory_order_relaxed);
+            }
+        }
+    }
+
     // 需要玩家二次确认的动作：覆盖/清除带管理范围的修饰键、把已绑普通键的键改成修饰键。
     struct PendingConfirm {
         enum class Kind { None, OverwriteModifier, ClearModifier, MarkModifier } kind = Kind::None;
@@ -413,6 +445,7 @@ namespace {
         bool wantKeyboard = true;
         int oldCode = -1;
         int newCode = -1;
+        int slot = -1;  // 触发确认的魔法栏位（MarkModifier 用它跳过本栏）
         std::string message;
     };
     PendingConfirm g_pendingConfirm{};
@@ -424,6 +457,7 @@ namespace {
         g_pendingConfirm.wantKeyboard = wantKeyboard;
         g_pendingConfirm.oldCode = oldCode;
         g_pendingConfirm.newCode = newCode;
+        g_pendingConfirm.slot = g_selectedSlot;
         g_pendingConfirm.message = std::move(message);
     }
 
@@ -537,7 +571,8 @@ namespace {
                     dirty = true;
                 } else if (curVal != -1) {
                     // 这个键还是别的栏位的普通键时，修饰键独占优先级更高：先确认，确认后解除那些绑定。
-                    const std::string others = OtherBindingSlotText(*cfg, wantKeyboard, curVal, &field);
+                    const std::string others =
+                        OtherBindingSlotText(*cfg, wantKeyboard, curVal, &field, g_selectedSlot);
                     if (!others.empty()) {
                         const std::string keyName = KeyNameFromCode(curVal, wantKeyboard);
                         const std::string format = IntegratedMagic::Strings::Get(
@@ -816,11 +851,14 @@ namespace {
                 }
                 ImGuiMCP::SameLine();
                 if (ImGuiMCP::SmallButton(IntegratedMagic::Strings::Get("Btn_Clear", "Clear").c_str())) {
-                    // 只解除修饰关系：键位绑定保持原样（取消修饰后就是普通按键），也不去清其它
-                    // 槽位上同键的绑定——否则「清掉一个修饰键」会顺手抹掉别处已经绑好的键位。
+                    // 和栏位行的 D 按钮同一套语义：修饰关系与它所在的绑定槽一起清成未绑定，
+                    // 不留下"修饰键没了却还挂着一个普通键"的残留。
+                    const int code = m.code;
+                    const int start = m.rangeStart;
                     m.code = -1;
                     m.rangeStart = -1;
                     m.rangeEnd = -1;
+                    ClearBindingOfCodeAtSlot(cfg, wantKeyboard, code, start);
                     dirty = true;
                 }
                 ImGuiMCP::PopID();
@@ -2556,9 +2594,10 @@ namespace {
         if (g_pendingConfirm.kind == PendingConfirm::Kind::None) return;
 
         const ImGuiMCP::ImVec2 disp = ImGuiMCP::GetIO()->DisplaySize;
-        ImGuiMCP::SetNextWindowPos(ImGuiMCP::ImVec2(disp.x * 0.5f, disp.y * 0.5f), ImGuiMCP::ImGuiCond_Always,
+        // 只在刚出现时居中；之后玩家可以按标题栏拖着走（之前用 Always 每帧强行复位，拖不动）。
+        ImGuiMCP::SetNextWindowPos(ImGuiMCP::ImVec2(disp.x * 0.5f, disp.y * 0.5f), ImGuiMCP::ImGuiCond_Appearing,
                                    ImGuiMCP::ImVec2(0.5f, 0.5f));
-        ImGuiMCP::SetNextWindowSize(ImGuiMCP::ImVec2(520.f, 0.f), ImGuiMCP::ImGuiCond_Always);
+        ImGuiMCP::SetNextWindowSize(ImGuiMCP::ImVec2(520.f, 0.f), ImGuiMCP::ImGuiCond_Appearing);
         bool open = true;
         if (!ImGuiMCP::Begin(IntegratedMagic::Strings::Get("Confirm_Title", "Confirm").c_str(), &open,
                              ImGuiMCP::ImGuiWindowFlags_NoResize | ImGuiMCP::ImGuiWindowFlags_NoCollapse)) {
@@ -2592,7 +2631,7 @@ namespace {
                 case PendingConfirm::Kind::MarkModifier:
                     // 修饰键独占优先级更高：解除该键在其它栏位上的普通键绑定，然后照常选范围。
                     ClearOtherBindings(cfg, g_pendingConfirm.wantKeyboard, g_pendingConfirm.oldCode,
-                                       g_pendingConfirm.field);
+                                       g_pendingConfirm.field, g_pendingConfirm.slot);
                     g_rangePicker.active = true;
                     g_rangePickerFocusRequested = true;
                     g_rangePicker.wantKeyboard = g_pendingConfirm.wantKeyboard;
